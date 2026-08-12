@@ -8,7 +8,7 @@ A multi-timeframe, multi-screenshot trade evaluator for the **XSMC V9.2** Tradin
 |---|---|---|---|
 | Anthropic (Claude) | `claude-sonnet-4-6` | `sk-ant-…` | `ANTHROPIC_API_KEY` |
 | OpenAI (GPT) | `gpt-4o` | `sk-…` | `OPENAI_API_KEY` |
-| Google (Gemini) | `gemini-2.5-flash` | `AIza…` | `GEMINI_API_KEY` |
+| Google (Gemini) | `gemini-3.6-flash` | `AIza…` | `GEMINI_API_KEY` |
 | Xiaomi MiMo | `mimo-v2.5-pro` | key from mimo.mi.com | `MIMO_API_KEY` |
 | OpenRouter | `anthropic/claude-sonnet-4.5` | `sk-or-…` | `OPENROUTER_API_KEY` |
 | Custom (OpenAI-compatible) | you choose | any | `CUSTOM_API_KEY` |
@@ -45,6 +45,8 @@ vercel.json     60s function timeout (vision calls can be slow)
 ```
 
 Robustness built in: 3 retries with backoff on 429/5xx, `max_tokens` → `max_completion_tokens` auto-fallback for newer OpenAI models, oversized screenshots auto-downscaled client-side to fit the 4.5 MB request limit, per-screen error isolation with re-read buttons.
+
+Gemini self-healing: Google retires model IDs for new users over time (e.g. `gemini-2.5-flash`, Aug 2026). If your requested Gemini model is rejected, the proxy automatically walks a fallback chain (`gemini-3.6-flash` → `gemini-3.5-flash-lite` → `gemini-2.5-flash`) and tries both the classic `generateContent` endpoint and the new Interactions API before giving up. Saved settings with a retired `gemini-2.x` model are auto-migrated on load.
 
 ## Disclaimer
 

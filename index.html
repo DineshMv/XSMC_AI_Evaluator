@@ -157,7 +157,7 @@ function parseJsonLoose(raw) {
 const PROVIDERS = {
   anthropic:  { label:"Anthropic (Claude)",           model:"claude-sonnet-4-6",           hint:"sk-ant-…" },
   openai:     { label:"OpenAI (GPT)",                 model:"gpt-4o",                      hint:"sk-…" },
-  gemini:     { label:"Google (Gemini)",              model:"gemini-2.5-flash",            hint:"AIza…" },
+  gemini:     { label:"Google (Gemini)",              model:"gemini-3.6-flash",            hint:"AIza…" },
   mimo:       { label:"Xiaomi MiMo",                  model:"mimo-v2.5-pro",               hint:"key from mimo.mi.com" },
   openrouter: { label:"OpenRouter (any model)",       model:"anthropic/claude-sonnet-4.5", hint:"sk-or-…" },
   custom:     { label:"Custom (OpenAI-compatible)",   model:"",                            hint:"any key", needsBase:true },
@@ -536,7 +536,11 @@ function App() {
   const [showHist, setShowHist] = useState(false);
   const [ledger, setLedger] = useState(() => loadLS("xsmc_ledger_v1", []));
   const [view, setView] = useState("decision");            // "decision" | "ledger"
-  const [cfg, setCfg] = useState(() => loadLS("xsmc_cfg_v1", { provider: "anthropic", apiKey: "", model: PROVIDERS.anthropic.model, baseUrl: "" }));
+  const [cfg, setCfg] = useState(() => {
+    const c = loadLS("xsmc_cfg_v1", { provider: "anthropic", apiKey: "", model: PROVIDERS.anthropic.model, baseUrl: "" });
+    if (c.provider === "gemini" && /^gemini-2\./.test(c.model || "")) c.model = PROVIDERS.gemini.model;  // migrate retired Gemini model ids
+    return c;
+  });
   const [envProviders, setEnvProviders] = useState([]);
   const [testState, setTestState] = useState(null);
   const cfgRef = useRef(cfg);

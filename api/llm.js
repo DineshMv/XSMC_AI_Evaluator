@@ -15,7 +15,7 @@
 const DEFAULTS = {
   anthropic:  { model: "claude-sonnet-4-6" },
   openai:     { base: "https://api.openai.com/v1",     model: "gpt-4o" },
-  gemini:     { model: "gemini-2.5-flash" },
+  gemini:     { model: "gemini-3.6-flash" },
   mimo:       { base: "https://api.xiaomimimo.com/v1", model: "mimo-v2.5-pro" },
   openrouter: { base: "https://openrouter.ai/api/v1",  model: "anthropic/claude-sonnet-4.5" },
   custom:     { base: "", model: "" },
@@ -86,7 +86,33 @@ async function callAnthropic(key, model, maxTokens, prompt, img) {
   return (d.content || []).filter(x => x.type === "text").map(x => x.text).join("");
 }
 
+// Google retires model IDs for new users over time (gemini-2.5-flash → "no
+// longer available to new users", Aug 2026). Self-healing strategy: walk a
+// model fallback chain, and for each model try the classic generateContent
+// endpoint first, then the new Interactions API. Hard-stop only on key/
+// permission errors so a bad key doesn't spray six requests.
+const GEMINI_FALLBACKS = ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"];
+
 async function callGemini(key, model, maxTokens, prompt, img) {
+  const chain = [model].concat(GEMINI_FALLBACKS.filter(m => m !== model));
+  let lastErr = null;
+  for (const m of chain) {
+    for (const fn of [geminiGenerate, geminiInteract]) {
+      try {
+        const t = await fn(key, m, maxTokens, prompt, img);
+        if (t && t.trim()) return t;
+        lastErr = new Error("Gemini: empty response from " + m);
+      } catch (e) {
+        lastErr = e;
+        const msg = String((e && e.message) || "");
+        if (/api key|permission|unauthorized|forbidden/i.test(msg)) throw e;
+      }
+    }
+  }
+  throw lastErr || new Error("Gemini: all models failed");
+}
+
+async function geminiGenerate(key, model, maxTokens, prompt, img) {
   const parts = [];
   if (img) parts.push({ inline_data: { mime_type: img.mime, data: img.data } });
   parts.push({ text: prompt });
@@ -101,6 +127,26 @@ async function callGemini(key, model, maxTokens, prompt, img) {
   if (!r.ok || d.error) throw new Error("Gemini: " + (d.error && d.error.message ? d.error.message : "HTTP " + r.status));
   const cand = d.candidates && d.candidates[0];
   return cand && cand.content && cand.content.parts ? cand.content.parts.map(p => p.text || "").join("") : "";
+}
+
+async function geminiInteract(key, model, maxTokens, prompt, img) {
+  const input = [];
+  if (img) input.push({ type: "image", mime_type: img.mime, data: img.data });
+  input.push({ type: "text", text: prompt });
+  const r = await fetch("https://generativelanguage.googleapis.com/v1beta2/interactions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({ model, input }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || d.error) throw new Error("Gemini (interactions): " + (d.error && d.error.message ? d.error.message : "HTTP " + r.status));
+  let out = "";
+  for (const s of d.steps || []) {
+    if (s.type === "model_output" && Array.isArray(s.content)) {
+      out += s.content.map(c => c.text || "").join("");
+    }
+  }
+  return out || String(d.output_text || "");
 }
 
 async function callOpenAICompat(base, key, model, maxTokens, prompt, img, provider) {
