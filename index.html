@@ -1,0 +1,1038 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>XSMC AI Evaluator · V9.2</title>
+<meta name="description" content="XSMC V9.2 multi-timeframe, multi-screenshot trade evaluator. Bring your own AI key — Anthropic, OpenAI, Gemini, Xiaomi MiMo, OpenRouter, or any OpenAI-compatible endpoint." />
+<style>html,body,#root{height:100%;margin:0;background:#080b10}</style>
+</head>
+<body>
+<div id="root"></div>
+<script crossorigin src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
+<script crossorigin src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7/babel.min.js"></script>
+<script type="text/babel" data-presets="react">
+const { useState, useCallback, useRef, useEffect } = React;
+
+// ════════════════════════════════════════════════════════════════════════════
+// XSMC V9.2 — MULTI-TIMEFRAME AI EVALUATOR (multi-screen, autonomous)
+//
+// Paste one or MORE TradingView screenshots (the same ticker on different
+// timeframes — e.g. 1H + 15m + 5m). Every screen is read automatically the
+// moment it lands; when all screens are read, the combined multi-timeframe
+// decision runs by itself (Auto-Pilot). All analysis is written in simple,
+// plain English. Decisions auto-save to the 📒 Ledger (CSV export).
+//
+// Built against XSMC_V9_2.pine (2026-08-11 audit-fix + automap batch):
+//   • Auto-Map mode tags "A·SCALP / A·INTRA / A·SWING / A·CUST" (V92-MAP)
+//   • "+SQZ" co-fire suffix on signal types, ledger-visible    (V92-A8)
+//   • E4 band widened to drPct 34–66%, compression-neutral     (V92-E4b/E4c)
+//   • Venue-correct, evidence-only session credit (NSE too)    (V92-F12b/c)
+//   • Engine 4 "E4 SQZ" squeeze-release signals                (V91-E4)
+//   • REDUCE exhaustion state + entry haircut                  (V91-F10b)
+//   • [C] cluster counters (rolling 100-bar, DOW-free)         (V91-D20b)
+//   • MTF "OFF ⚠" honesty guard + collapse ⚠                   (C1 / V2-4)
+//   • BB RET breaker-block retest entries                      (V9-H1)
+//   • Per-TF rolling dealing range frame                       (V91-F6)
+//   • Audit rows RAW LOC / CHAIN / CONF-ND                     (V91-OBS)
+// ════════════════════════════════════════════════════════════════════════════
+
+// ─── Tokens ──────────────────────────────────────────────────────────────────
+const C = { bg:"#080b10", card:"#0d1117", card2:"#111720", border:"#1c2535", border2:"#243044", teal:"#00e5b0", bull:"#00c087", bear:"#ff3d5a", gold:"#f5a623", blue:"#2962ff", blueDim:"#7ea6ff", text:"#c9d4e8", muted:"#5a6a80", dim:"#2a3548" };
+
+const DECISION = {
+  BUY:   { color: C.bull,  bg: "#00c08716", border: "#00c08728", icon: "▲" },
+  SELL:  { color: C.bear,  bg: "#ff3d5a16", border: "#ff3d5a28", icon: "▼" },
+  WAIT:  { color: C.gold,  bg: "#f5a62316", border: "#f5a62328", icon: "◎" },
+  AVOID: { color: C.muted, bg: "#1c253550", border: "#2a354860", icon: "⊘" },
+};
+const GRADE_COLOR = { "A+": C.teal, A: C.bull, B: C.gold, C: "#ff8c00", D: C.bear, F: "#cc0033" };
+const LAYER_C = { pass: C.bull, warn: C.gold, fail: C.bear };
+const LAYER_I = { pass: "✓", warn: "⚠", fail: "✕" };
+const SIZE_C = { FULL: C.teal, STANDARD: C.bull, HALF: C.gold, QUARTER: "#ff8c00", PAPER: C.muted };
+const ALIGN_C = { ALIGNED: C.bull, MIXED: C.gold, CONFLICT: C.bear };
+const ACTION_C = { BUY: C.bull, SELL: C.bear, HOLD: C.gold };
+const LEAN_C = { BULL: C.bull, BEAR: C.bear, NEUT: C.gold };
+const LEAN_I = { BULL: "▲", BEAR: "▼", NEUT: "→" };
+
+const MAX_SCREENS = 8;
+
+// ─── Small helpers ───────────────────────────────────────────────────────────
+let _uidN = 0;
+const uid = () => "scr_" + (++_uidN) + "_" + Date.now();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const fmtN = v => v != null && v !== "" && !isNaN(Number(v))
+  ? Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "—";
+
+// Downscale very large screenshots so they fit the serverless body limit
+// (~4.5 MB) while keeping dashboard text legible (up to 2000 px wide).
+function shrinkImage(dataUrl, type) {
+  return new Promise(resolve => {
+    const pass = () => resolve({ url: dataUrl, base64: dataUrl.split(",")[1], type });
+    if (dataUrl.length < 1400000) return pass();
+    const im = new Image();
+    im.onload = () => {
+      const maxW = 2000;
+      if (im.width <= maxW && dataUrl.length < 2800000) return pass();
+      const scale = Math.min(1, maxW / im.width);
+      const cv = document.createElement("canvas");
+      cv.width = Math.round(im.width * scale);
+      cv.height = Math.round(im.height * scale);
+      cv.getContext("2d").drawImage(im, 0, 0, cv.width, cv.height);
+      const out = cv.toDataURL("image/jpeg", 0.92);
+      resolve({ url: out, base64: out.split(",")[1], type: "image/jpeg" });
+    };
+    im.onerror = pass;
+    im.src = dataUrl;
+  });
+}
+
+// Timeframe → minutes, so screens sort highest-TF first.
+function tfMinutes(tf) {
+  if (tf == null) return 0;
+  const s = String(tf).trim().toUpperCase().replace(/\s+/g, "");
+  if (/^\d+$/.test(s)) return parseInt(s, 10);
+  let m = s.match(/^(\d*)(MIN|M)$/);           // "15M", "3MIN" → minutes
+  if (m) return parseInt(m[1] || "1", 10);
+  m = s.match(/^(\d*)H/);                       // "1H", "4H"
+  if (m) return parseInt(m[1] || "1", 10) * 60;
+  m = s.match(/^(\d*)D/);                       // "D", "1D"
+  if (m) return parseInt(m[1] || "1", 10) * 1440;
+  m = s.match(/^(\d*)W/);                       // "W", "1W"
+  if (m) return parseInt(m[1] || "1", 10) * 10080;
+  return 0;
+}
+function tfLabel(tf) {
+  const mins = tfMinutes(tf);
+  if (!mins) return String(tf || "?");
+  if (mins >= 10080) return (mins / 10080) + "W";
+  if (mins >= 1440) return (mins / 1440) + "D";
+  if (mins >= 60) return (mins / 60) + "H";
+  return mins + "m";
+}
+
+// Current price for the ledger — prefer the lowest-TF screen (freshest read),
+// fall back to the entry/signal price if the chart price was unreadable.
+function pickPrice(shots) {
+  for (let i = shots.length - 1; i >= 0; i--) {
+    const p = shots[i]?.lastPrice;
+    if (p != null && !isNaN(Number(p))) return Number(p);
+  }
+  for (let i = shots.length - 1; i >= 0; i--) {
+    const d = shots[i] || {};
+    const p = d.entry != null ? d.entry : d.signalAt;
+    if (p != null && !isNaN(Number(p))) return Number(p);
+  }
+  return null;
+}
+
+const nowStamp = () => new Date().toLocaleString("en-US", { month:"short", day:"numeric", hour:"2-digit", minute:"2-digit" });
+
+function pctChange(a, b) {
+  if (a == null || b == null || !Number(a)) return null;
+  return ((Number(b) - Number(a)) / Number(a)) * 100;
+}
+
+function ledgerToCsv(rows) {
+  const esc = v => '"' + String(v == null ? "" : v).replace(/"/g, '""') + '"';
+  const head = ["Ticker","Play TF","First Checked","Price First","Price Now","Change %","Status First","Status Now","Entry","Stop (Exit)","Target 1","Target 2","Action","Checks","Last Checked"];
+  const lines = [head.map(esc).join(",")];
+  rows.forEach(r => {
+    const chg = pctChange(r.firstPrice, r.nowPrice);
+    lines.push([r.ticker, r.playTf, r.firstTs, r.firstPrice, r.nowPrice, chg != null ? chg.toFixed(2) : "", r.firstStatus, r.nowStatus, r.entry, r.stop, r.t1, r.t2, r.action, r.checks, r.lastTs].map(esc).join(","));
+  });
+  return lines.join("\n");
+}
+
+// Tolerant JSON reader — strips fences, grabs outermost { … }.
+function parseJsonLoose(raw) {
+  let t = String(raw || "").replace(/```json|```/g, "").trim();
+  const a = t.indexOf("{"), b = t.lastIndexOf("}");
+  if (a >= 0 && b > a) t = t.slice(a, b + 1);
+  return JSON.parse(t);
+}
+
+// ─── Providers (bring-your-own-key) ──────────────────────────────────────────
+const PROVIDERS = {
+  anthropic:  { label:"Anthropic (Claude)",           model:"claude-sonnet-4-6",           hint:"sk-ant-…" },
+  openai:     { label:"OpenAI (GPT)",                 model:"gpt-4o",                      hint:"sk-…" },
+  gemini:     { label:"Google (Gemini)",              model:"gemini-2.5-flash",            hint:"AIza…" },
+  mimo:       { label:"Xiaomi MiMo",                  model:"mimo-v2.5-pro",               hint:"key from mimo.mi.com" },
+  openrouter: { label:"OpenRouter (any model)",       model:"anthropic/claude-sonnet-4.5", hint:"sk-or-…" },
+  custom:     { label:"Custom (OpenAI-compatible)",   model:"",                            hint:"any key", needsBase:true },
+};
+function detectProvider(key) {
+  const k = (key || "").trim();
+  if (k.startsWith("sk-ant-")) return "anthropic";
+  if (k.startsWith("sk-or-")) return "openrouter";
+  if (k.startsWith("AIza")) return "gemini";
+  if (k.startsWith("sk-")) return "openai";
+  return null;
+}
+const loadLS = (k, fb) => { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? fb : v; } catch (e) { return fb; } };
+const saveLS = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
+
+// ─── Robust API caller: /api/llm proxy + retries with backoff ────────────────
+async function callLLM(cfg, payload, maxTokens) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch("/api/llm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: cfg.provider, apiKey: cfg.apiKey, model: cfg.model, baseUrl: cfg.baseUrl, maxTokens, ...payload }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        lastErr = new Error(data.error || "HTTP " + res.status);
+        if (res.status === 429 || res.status >= 500) { await sleep(900 * (attempt + 1)); continue; }
+        throw lastErr;
+      }
+      if (!data.text || !String(data.text).trim()) { lastErr = new Error("Empty response"); await sleep(700); continue; }
+      return data.text;
+    } catch (e) {
+      lastErr = e;
+      const m = String(e.message || "");
+      if (/^HTTP 4/.test(m) && !/^HTTP 429/.test(m)) break;
+      if (!/^HTTP /.test(m) && attempt < 2) { await sleep(800 * (attempt + 1)); continue; }
+      if (/^HTTP (429|5)/.test(m)) { await sleep(800 * (attempt + 1)); continue; }
+      break;
+    }
+  }
+  throw lastErr || new Error("All attempts failed");
+}
+
+// ─── Prompt 1: per-screen extraction (V9.1 dashboard + chart) ────────────────
+const EXTRACT_PROMPT = `You are reading ONE TradingView chart screenshot with the XSMC V9.2 indicator (header may read "XSMC V9.2", "XSMC V9.1", "XSMC V91", or an older "V9.0"/"V8").
+
+READ THE DASHBOARD (2-column table panel, usually bottom-right, opaque gray):
+- Header row: "XSMC V9.2" + mode tag SCALP/INTRA/SWING/CUST. An "A·" prefix (e.g. "A·INTRA") means Auto-Map is on (mode + MTF frames follow the chart timeframe) → set autoMapped=true and keep the FULL tag in modeTag. A trailing ⚠ on the tag means degraded MTF → modeWarn=true.
+- SETUP → regime: EXPANSION/TREND/TRANSIT/COMPRESS/WEAK/RANGE
+- MTF → symbol (▲▲ / →▲ / → / →▼ / ▼▼) and score -7..+7. If the cell says "OFF ⚠" set mtfOff=true. If the reading has a trailing ⚠ set mtfCollapse=true (degraded, chart TF >= confirmation TF).
+- LOCATION → zone DEEP DISC/DISCOUNT/EQUILIB/PREMIUM/DEEP PREM + percent number → drPct
+- LIQUIDITY → number 0-15
+- DISPLACE → INST/STRONG/MOD/WEAK/NONE
+- BIAS → BULL/BEAR/NEUT (▲/▼/→ prefix)
+- "▲ BULL" row → bullC count (the number before [C]); "▼ BEAR" row → bearC
+- AF MULT → copy string, e.g. "88-112%"
+- SIGNAL → copy exact text to signalRow. Parse: "WATCHING" → signalDir null. "▲ BUY 63 (CONFIRM)" → signalDir "BUY", signalConf 63, signalType "CONFIRM". "▼ SELL 71 (OB RET)" likewise. Types: EARLY, CONFIRM, REVERSAL, OB RET, FVG RET, BB RET, E4 SQZ. V9.2: a type may carry a "+SQZ" suffix (e.g. "CONFIRM+SQZ", "OB RET+SQZ") meaning the squeeze engine co-fired — keep the FULL string in signalType. "⚠ REDUCE ▼ [C]12" → reduceActive=true, reduceDir="BEAR" (▼ = trim longs); ▲ → reduceDir="BULL" (trim shorts).
+- VWAP → ABOVE/BELOW/AT
+- Position header row: "── NO POSITION ──" → posState "NONE"; "⏳ AWAITING RETEST" → "WAITING"; "⚡ RETEST IN ZONE" → "TRIGGERED"; "● POSITION ACTIVE" → "ACTIVE". A " · ⚠REDUCE" suffix → reduceActive=true.
+- SIGNAL @ → signalAt price. ENTRY → entry price ("WAITING..." → null). STOP → stop. TARGET 1 → t1 (trailing " ✓" → t1Hit=true). TARGET 2 → t2; if it shows "P&L:+1.23%" also set pnlPct.
+- Audit rows if present (RAW LOC / CHAIN / CONF/ND): copy raw cell text into auditRawLoc, auditChain, auditConfNd.
+
+READ THE CHART:
+- ticker from the top-left symbol (AMD from "NASDAQ:AMD", NIFTY from "NSE:NIFTY"), timeframe (1m/3m/5m/15m/30m/1H/2H/4H/D/W).
+- lastPrice: the CURRENT price — read the highlighted price label on the right-edge price scale at the last candle, or the C= value in the top-left OHLC readout. Number only, no currency symbol.
+- Collect visible label texts near recent bars into chartLabels[], e.g. "BOS A HH", "CHoCH A", "i CHoCH", "SWEEP", "SWEEP2", "SFP↑", "SFP↓", "IDM↑", "IDM↓", "⚠ REDUCE ▼ [C]=12", "✓ CONFIRM | BUY 63", "✓ CONFIRM+SQZ | BUY 63", "✓ E4 SQZ | SELL 58", "Low RR", "▶ ENTERED".
+- Note stop/target lines and OB/FVG/BB boxes near current price in notes if useful.
+
+If this is clearly NOT an XSMC chart screenshot, return exactly {"isXsmc":false}.
+Use null for anything unreadable. Never guess prices.
+
+RETURN ONLY JSON, no markdown, no commentary:
+{"isXsmc":true,"ticker":null,"timeframe":null,"lastPrice":null,"modeTag":null,"autoMapped":false,"modeWarn":false,"regime":null,"mtfOff":false,"mtfCollapse":false,"mtfSymbol":null,"mtfScore":null,"location":null,"drPct":null,"liquidity":null,"displacement":null,"bias":null,"bullC":null,"bearC":null,"afMult":null,"signalRow":null,"signalDir":null,"signalConf":null,"signalType":null,"reduceActive":false,"reduceDir":null,"vwap":null,"posState":null,"signalAt":null,"entry":null,"stop":null,"t1":null,"t1Hit":false,"t2":null,"pnlPct":null,"auditRawLoc":null,"auditChain":null,"auditConfNd":null,"chartLabels":[],"notes":null}`;
+
+// ─── Prompt 2: combined multi-timeframe evaluation (simple English out) ──────
+const buildEvalPrompt = (shots, style, notes) => {
+  const screenBlock = shots.map((d, i) =>
+    "SCREEN " + (i + 1) + " — " + (d.ticker || "?") + " " + tfLabel(d.timeframe) + ":\n" + JSON.stringify(d)
+  ).join("\n\n");
+  const tickers = [...new Set(shots.map(d => (d.ticker || "?").toUpperCase()))];
+
+  return `You are the head trade analyst for XSMC V9.2 (a Smart Money Concepts TradingView indicator). Below are ${shots.length} screen reads of ${tickers.join(" / ")} on different timeframes, listed HIGHEST timeframe first. Combine them into ONE decision.
+
+HOW XSMC V9.2 WORKS (apply these rules):
+• Engines: E1 EARLY = sweep + strong move at a cheap/expensive price (early idea, wait for retest). E2 CONFIRM/REVERSAL = structure break within last 3 bars (strongest). E3 OB RET / FVG RET / BB RET = price returned to a smart-money zone inside a trend. E4 SQZ = breakout from a tight squeeze at mid-range (drPct 34-66%); only valid when regime was COMPRESS recently, and V9.2 scores its eligibility compression-neutral so the squeeze no longer taxes itself.
+• A "+SQZ" suffix on a signal type (e.g. "CONFIRM+SQZ") means a normal engine fired AND the squeeze-release condition co-fired — treat it as the base type with extra fuel behind it.
+• Real confidence bars by mode tag: SCALP needs 48+, INTRA 53+, SWING 52+, CUST varies.
+• An "A·" prefix on the mode tag (A·SCALP / A·INTRA / A·SWING / A·CUST) = Auto-Map: the mode and MTF frames follow the chart timeframe automatically (<=3m scalp, 5-15m intraday, 30m-4H swing, 1D+ custom with weekly/monthly frames). Same confidence bars apply; screens on very high TFs (1D+) run Custom thresholds.
+• Session points are venue-aware (real exchange open, NSE included) and only paid with directional evidence — a session mention is never free points.
+• [C] counters = bars in the last 100 that scored above the bar. 8+ on one side = dense cluster of conviction.
+• REDUCE (⚠) = exhaustion warning. It means "take some profit / tighten stops" on the side it points against. It is NOT an entry signal and never flips the trend. While active, new opposing entries are already weakened by ~8 pts inside the engine.
+• MTF cell: "OFF ⚠" = multi-timeframe data disabled — ignore that cell. Trailing ⚠ = degraded reading (chart TF >= confirmation TF) — treat as weak evidence, never as a strong stack.
+• LOCATION: buy in DISCOUNT/DEEP DISC, sell in PREMIUM/DEEP PREM. The mid-range band (34-66%) is only tradeable via E4 SQZ (or a +SQZ co-fire).
+• Regime: EXPANSION/TREND favor trades. TRANSIT = caution. RANGE = mostly avoid (extremes only). COMPRESS = wait for the E4 release.
+• V9.2 uses a per-timeframe dealing range, so screens CAN legitimately disagree on LOCATION — that is information, not an error.
+
+HOW TO COMBINE SCREENS:
+• The highest timeframe sets the direction (bias + MTF + structure labels).
+• The lowest timeframe times the entry (signal row, zones, position block).
+• Say BUY or SELL only when higher and lower timeframes agree AND at least one screen shows a live signal, or a pending/active position worth joining.
+• Leaning but not ready → WAIT, and say exactly what to watch for. Direct conflict, RANGE everywhere, or REDUCE firing against the trade → AVOID (or WAIT if close).
+• REDUCE against the proposed trade → cap sizing at HALF and add a warning.
+• Levels: prefer the dashboard STOP/TARGET rows from the entry-timeframe screen. Compute t1_r/t2_r as reward-vs-risk multiples when numbers allow.
+
+LANGUAGE RULES — VERY IMPORTANT:
+• Every text field must be SIMPLE English. Short sentences, 12 words or fewer.
+• Everyday words only. If a trading term is unavoidable, explain it in brackets, e.g. "sweep (a quick fake dip that grabs stop orders)".
+• Speak directly to the trader: "Buy only if…", "Wait for…", "Do nothing until…".
+
+TRADER CONTEXT: style=${style || "Auto"}; notes=${notes || "none"}${tickers.length > 1 ? "; WARNING: screens show DIFFERENT tickers (" + tickers.join(", ") + ") — call this out and judge only the majority ticker" : ""}
+
+${screenBlock}
+
+RETURN ONLY valid JSON, no markdown:
+{"decision":"BUY|SELL|WAIT|AVOID","score":0-100,"grade":"A+|A|B|C|D|F","sizing":"FULL|STANDARD|HALF|QUARTER|PAPER",
+"play_tf":"the ONE timeframe to run this trade on (usually the lowest screen), e.g. 15m",
+"headline":"one sentence, max 12 words",
+"story":["2 to 4 short sentences telling what all screens say together"],
+"alignment":{"verdict":"ALIGNED|MIXED|CONFLICT","note":"one short sentence"},
+"screens":[{"tf":"1H","lean":"BULL|BEAR|NEUT","read":"one short plain sentence"}],
+"plan":{"action":"one short instruction","entry":null,"stop":null,"stop_why":"max 8 words","t1":null,"t1_r":"1.8R","t2":null,"t2_r":"3.2R","partial":"max 10 words"},
+"layers":{"regime":"pass|warn|fail","location":"pass|warn|fail","mtf":"pass|warn|fail","sweep":"pass|warn|fail","displacement":"pass|warn|fail","structure":"pass|warn|fail","zone":"pass|warn|fail"},
+"good":["max 8 words each, up to 3"],
+"risks":["max 8 words each, up to 3"],
+"warnings":["one plain sentence per active ⚠ issue (REDUCE, MTF off or degraded, mixed tickers, collapse); [] if none"],
+"change_mind":"one sentence: what price move proves this wrong",
+"next_step":"one sentence: exactly what to do right now"}
+The "screens" array must have one entry per screen, same order as given (highest TF first).`;
+};
+
+// ─── Shared input style ──────────────────────────────────────────────────────
+const inp = { width:"100%", background:C.bg, border:"1px solid " + C.border, borderRadius:6, padding:"7px 10px", color:C.text, fontSize:13, fontFamily:"monospace", outline:"none", boxSizing:"border-box" };
+const mono = { fontFamily:"monospace" };
+
+// ─── Tiny components ─────────────────────────────────────────────────────────
+function SHdr({ icon, children, right }) {
+  return (
+    <div style={{ display:"flex", alignItems:"center", gap:7, marginBottom:10, paddingBottom:7, borderBottom:"1px solid " + C.border }}>
+      <span style={{ fontSize:13 }}>{icon}</span>
+      <span style={{ fontSize:10, fontWeight:700, letterSpacing:2, color:C.teal, textTransform:"uppercase", ...mono, flex:1 }}>{children}</span>
+      {right}
+    </div>
+  );
+}
+function Chip({ children, color, bg }) {
+  return <span style={{ ...mono, fontSize:10, padding:"2px 8px", borderRadius:4, background:bg || "#1c253570", color:color || C.muted, letterSpacing:.5, whiteSpace:"nowrap" }}>{children}</span>;
+}
+function ScoreBar({ score, color }) {
+  const [w, setW] = useState(0);
+  useEffect(() => { const t = setTimeout(() => setW(score), 80); return () => clearTimeout(t); }, [score]);
+  return (
+    <div style={{ flex:1, height:6, background:C.dim, borderRadius:3, overflow:"hidden" }}>
+      <div style={{ height:"100%", width:w + "%", background:color, borderRadius:3, transition:"width 1s cubic-bezier(.34,1.56,.64,1)" }} />
+    </div>
+  );
+}
+function Price({ value, color, size=20 }) {
+  return <div style={{ ...mono, fontSize:size, fontWeight:800, letterSpacing:-0.5, lineHeight:1, color: value != null ? color : C.muted }}>{fmtN(value)}</div>;
+}
+function LayerDot({ label, value }) {
+  const v = value || "warn";
+  return (
+    <div style={{ background:LAYER_C[v] + "10", border:"1px solid " + LAYER_C[v] + "25", borderRadius:6, padding:"7px 4px", textAlign:"center" }}>
+      <div style={{ fontSize:13, color:LAYER_C[v] }}>{LAYER_I[v]}</div>
+      <div style={{ fontSize:8, ...mono, color:C.muted, marginTop:3, letterSpacing:.5 }}>{label}</div>
+    </div>
+  );
+}
+
+// ─── Multi-image intake ──────────────────────────────────────────────────────
+function MultiDrop({ onFiles, count }) {
+  const [drag, setDrag] = useState(false);
+  const fileRef = useRef(null);
+
+  useEffect(() => {
+    const h = e => {
+      const files = [];
+      for (const it of e.clipboardData?.items || []) {
+        if (it.type.startsWith("image/")) files.push(it.getAsFile());
+      }
+      if (files.length) { onFiles(files); e.preventDefault(); }
+    };
+    window.addEventListener("paste", h);
+    return () => window.removeEventListener("paste", h);
+  }, [onFiles]);
+
+  return (
+    <div>
+      <div
+        onClick={() => fileRef.current?.click()}
+        onDragOver={e => { e.preventDefault(); setDrag(true); }}
+        onDragLeave={() => setDrag(false)}
+        onDrop={e => { e.preventDefault(); setDrag(false); onFiles([...e.dataTransfer.files]); }}
+        style={{
+          border: "2px dashed " + (drag ? C.teal : C.border), borderRadius: 9, cursor: "pointer",
+          background: drag ? "#00e5b006" : "#050709", transition: "all .2s",
+          display:"flex", alignItems:"center", justifyContent:"center", flexDirection:"column", gap:5,
+          padding: count ? 12 : 18, minHeight: count ? 60 : 95,
+        }}
+      >
+        <div style={{ fontSize: count ? 16 : 22, opacity:.4 }}>📷</div>
+        <div style={{ fontSize:11, color:C.muted, ...mono }}>
+          {count ? "Add more timeframes · paste / drop / click" : "Paste screenshots · Ctrl+V / ⌘V"}
+        </div>
+        {!count && <div style={{ fontSize:10, color:C.dim, ...mono }}>1H + 15m + 5m of the same ticker works best</div>}
+      </div>
+      <input ref={fileRef} type="file" accept="image/*" multiple style={{ display:"none" }}
+        onChange={e => { onFiles([...e.target.files]); e.target.value = ""; }} />
+    </div>
+  );
+}
+
+// ─── One screen card ─────────────────────────────────────────────────────────
+function ScreenCard({ scr, onRemove, onRetry }) {
+  const d = scr.data || {};
+  const notX = scr.status === "ok" && d.isXsmc === false;
+  const stC = scr.status === "ok" ? (notX ? C.gold : C.bull) : scr.status === "error" ? C.bear : C.blueDim;
+  const stTxt = scr.status === "queued" ? "QUEUED" : scr.status === "reading" ? "READING…" :
+                scr.status === "error" ? "FAILED" : notX ? "NOT XSMC?" : "READ ✓";
+  const sig = d.signalRow || (d.reduceActive ? "⚠ REDUCE" : null);
+  const sigC = d.signalDir === "BUY" ? C.bull : d.signalDir === "SELL" ? C.bear : d.reduceActive ? C.gold : C.muted;
+  const warn = [];
+  if (d.mtfOff) warn.push("MTF OFF");
+  if (d.mtfCollapse || d.modeWarn) warn.push("MTF ⚠");
+  if (d.reduceActive) warn.push("REDUCE " + (d.reduceDir === "BEAR" ? "▼" : d.reduceDir === "BULL" ? "▲" : ""));
+
+  return (
+    <div style={{ background:C.card2, border:"1px solid " + (scr.status === "error" ? "#ff3d5a35" : C.border), borderRadius:8, padding:9, display:"flex", gap:9 }}>
+      <img src={scr.url} alt="" style={{ width:54, height:40, objectFit:"cover", borderRadius:5, border:"1px solid " + C.border, flexShrink:0 }} />
+      <div style={{ flex:1, minWidth:0 }}>
+        <div style={{ display:"flex", alignItems:"center", gap:6, flexWrap:"wrap" }}>
+          <span style={{ ...mono, fontSize:12, fontWeight:800, color:C.text }}>{d.ticker || "…"}</span>
+          <Chip color={C.teal} bg="#00e5b014">{d.timeframe ? tfLabel(d.timeframe) : "TF?"}</Chip>
+          {d.modeTag && <Chip>{d.modeTag}</Chip>}
+          <span style={{ ...mono, fontSize:9, color:stC, marginLeft:"auto", letterSpacing:1, display:"flex", alignItems:"center", gap:5 }}>
+            {scr.status === "reading" && <span style={{ width:9, height:9, borderRadius:"50%", border:"2px solid " + C.blueDim, borderTopColor:"transparent", animation:"spin .7s linear infinite", display:"inline-block" }} />}
+            {stTxt}
+          </span>
+        </div>
+        {scr.status === "ok" && !notX && (
+          <>
+            <div style={{ ...mono, fontSize:10, color:C.muted, marginTop:4, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>
+              {(d.regime || "—")} · MTF {d.mtfOff ? "OFF" : (d.mtfSymbol || "") + " " + (d.mtfScore ?? "—")} · {(d.location || "—")}{d.drPct != null ? " " + d.drPct + "%" : ""} · {(d.bias || "—")}
+            </div>
+            <div style={{ display:"flex", gap:5, marginTop:4, flexWrap:"wrap", alignItems:"center" }}>
+              {sig && <Chip color={sigC} bg={sigC + "14"}>{sig}</Chip>}
+              {d.posState && d.posState !== "NONE" && <Chip color={C.gold} bg="#f5a62314">{d.posState}</Chip>}
+              {warn.map((w, i) => <Chip key={i} color={C.gold} bg="#f5a62314">⚠ {w}</Chip>)}
+            </div>
+          </>
+        )}
+        {scr.status === "error" && (
+          <div style={{ ...mono, fontSize:10, color:C.bear, marginTop:4, lineHeight:1.4, wordBreak:"break-word" }}>{scr.error}</div>
+        )}
+        {notX && (
+          <div style={{ ...mono, fontSize:10, color:C.gold, marginTop:4 }}>Does not look like an XSMC chart — it will be skipped.</div>
+        )}
+      </div>
+      <div style={{ display:"flex", flexDirection:"column", gap:5, flexShrink:0 }}>
+        <button onClick={onRemove} title="Remove" style={{ background:"transparent", border:"1px solid " + C.border, borderRadius:5, color:C.muted, fontSize:10, cursor:"pointer", padding:"2px 7px", ...mono }}>✕</button>
+        {(scr.status === "error" || scr.status === "ok") && (
+          <button onClick={onRetry} title="Re-read" style={{ background:"transparent", border:"1px solid " + C.border, borderRadius:5, color:C.muted, fontSize:10, cursor:"pointer", padding:"2px 7px", ...mono }}>↻</button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─── Ledger dashboard ────────────────────────────────────────────────────────
+function Ledger({ rows, onOpen, onDelete, onClear }) {
+  const exportCsv = () => {
+    const blob = new Blob([ledgerToCsv(rows)], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "xsmc_ledger_" + new Date().toISOString().slice(0, 10) + ".csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 500);
+  };
+
+  const th = { padding:"7px 9px", fontSize:9, letterSpacing:1, color:C.muted, textTransform:"uppercase", textAlign:"left", borderBottom:"1px solid " + C.border2, whiteSpace:"nowrap", fontFamily:"monospace" };
+  const td = { padding:"8px 9px", fontSize:11, fontFamily:"monospace", borderBottom:"1px solid " + C.border, whiteSpace:"nowrap", verticalAlign:"middle" };
+
+  return (
+    <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
+      <div style={{ display:"flex", alignItems:"center", gap:10 }}>
+        <div>
+          <div style={{ fontWeight:700, fontSize:14 }}>📒 Decision Ledger</div>
+          <div style={{ fontSize:10, color:C.muted, fontFamily:"monospace", letterSpacing:.5, marginTop:2 }}>
+            Auto-saves every decision · re-check a ticker to refresh its "now" columns · saved in this browser (localStorage) · export CSV anytime
+          </div>
+        </div>
+        <div style={{ marginLeft:"auto", display:"flex", gap:8 }}>
+          <button onClick={exportCsv} disabled={!rows.length} style={{ background: rows.length ? "#00e5b014" : "transparent", border:"1px solid " + (rows.length ? "#00e5b040" : C.border), borderRadius:6, padding:"6px 12px", color: rows.length ? C.teal : C.muted, fontSize:11, cursor: rows.length ? "pointer" : "default", fontFamily:"monospace" }}>⬇ EXPORT CSV</button>
+          <button onClick={onClear} disabled={!rows.length} style={{ background:"transparent", border:"1px solid " + C.border, borderRadius:6, padding:"6px 12px", color:C.muted, fontSize:11, cursor: rows.length ? "pointer" : "default", fontFamily:"monospace" }}>CLEAR</button>
+        </div>
+      </div>
+
+      {!rows.length && (
+        <div style={{ display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", gap:12, minHeight:320, border:"1px dashed " + C.border, borderRadius:10 }}>
+          <div style={{ fontSize:28, opacity:.3 }}>📒</div>
+          <div style={{ textAlign:"center", fontSize:12, color:C.muted, fontFamily:"monospace", lineHeight:1.8 }}>
+            The ledger is empty.<br/>Every decision you run is saved here automatically.
+          </div>
+        </div>
+      )}
+
+      {rows.length > 0 && (
+        <div style={{ background:C.card, border:"1px solid " + C.border, borderRadius:10, overflowX:"auto" }}>
+          <table style={{ borderCollapse:"collapse", width:"100%", minWidth:1050 }}>
+            <thead>
+              <tr>
+                {["TICKER","PLAY TF","1ST PRICE","PRICE NOW","Δ%","1ST STATUS","STATUS NOW","ENTRY","STOP (EXIT)","TARGET 1","TARGET 2","ACTION","CHK","LAST CHECK",""].map((h, i) => (
+                  <th key={i} style={th}>{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map(r => {
+                const chg = pctChange(r.firstPrice, r.nowPrice);
+                const chgC = chg == null ? C.muted : chg >= 0 ? C.bull : C.bear;
+                const aC = ACTION_C[r.action] || C.muted;
+                const stC = s => String(s || "").startsWith("BUY") ? C.bull : String(s || "").startsWith("SELL") ? C.bear : C.gold;
+                return (
+                  <tr key={r.id} onClick={() => onOpen(r)} style={{ cursor:"pointer" }}
+                      onMouseEnter={e => e.currentTarget.style.background = "#111720"}
+                      onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
+                    <td style={{ ...td, fontWeight:800, color:C.text }}>{r.ticker}</td>
+                    <td style={{ ...td, color:C.teal }}>{r.playTf}</td>
+                    <td style={{ ...td, color:C.muted }}>{fmtN(r.firstPrice)}</td>
+                    <td style={{ ...td, color:C.text, fontWeight:700 }}>{fmtN(r.nowPrice)}</td>
+                    <td style={{ ...td, color:chgC, fontWeight:700 }}>{chg == null ? "—" : (chg >= 0 ? "+" : "") + chg.toFixed(2) + "%"}</td>
+                    <td style={{ ...td, color:stC(r.firstStatus) }}>{r.firstStatus}</td>
+                    <td style={{ ...td, color:stC(r.nowStatus), fontWeight:700 }}>{r.nowStatus}</td>
+                    <td style={{ ...td, color:C.blueDim }}>{fmtN(r.entry)}</td>
+                    <td style={{ ...td, color:C.bear }}>{fmtN(r.stop)}</td>
+                    <td style={{ ...td, color:C.gold }}>{fmtN(r.t1)}</td>
+                    <td style={{ ...td, color:C.teal }}>{fmtN(r.t2)}</td>
+                    <td style={td}><span style={{ padding:"2px 8px", borderRadius:4, background:aC + "16", border:"1px solid " + aC + "30", color:aC, fontWeight:800, letterSpacing:1 }}>{r.action}</span></td>
+                    <td style={{ ...td, color:C.muted }}>{r.checks}</td>
+                    <td style={{ ...td, color:C.muted, fontSize:10 }}>{r.lastTs}</td>
+                    <td style={td}>
+                      <button onClick={e => { e.stopPropagation(); onDelete(r.id); }} title="Remove row"
+                        style={{ background:"transparent", border:"1px solid " + C.border, borderRadius:4, color:C.muted, fontSize:10, cursor:"pointer", padding:"1px 6px", fontFamily:"monospace" }}>✕</button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {rows.length > 0 && (
+        <div style={{ fontSize:10, color:C.dim, fontFamily:"monospace" }}>
+          Click a row to reopen its full verdict · "1st" columns freeze at the first check, "now" columns update on every re-check.
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── Main ────────────────────────────────────────────────────────────────────
+function App() {
+  const [screens, setScreens] = useState([]);
+  const [style, setStyle] = useState("Auto");
+  const [notes, setNotes] = useState("");
+  const [autoPilot, setAutoPilot] = useState(true);
+  const [result, setResult] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const [dirty, setDirty] = useState(false);
+  const [history, setHistory] = useState([]);
+  const [showHist, setShowHist] = useState(false);
+  const [ledger, setLedger] = useState(() => loadLS("xsmc_ledger_v1", []));
+  const [view, setView] = useState("decision");            // "decision" | "ledger"
+  const [cfg, setCfg] = useState(() => loadLS("xsmc_cfg_v1", { provider: "anthropic", apiKey: "", model: PROVIDERS.anthropic.model, baseUrl: "" }));
+  const [envProviders, setEnvProviders] = useState([]);
+  const [testState, setTestState] = useState(null);
+  const cfgRef = useRef(cfg);
+  useEffect(() => { cfgRef.current = cfg; saveLS("xsmc_cfg_v1", cfg); }, [cfg]);
+  useEffect(() => { saveLS("xsmc_ledger_v1", ledger); }, [ledger]);
+  useEffect(() => { fetch("/api/llm").then(r => r.json()).then(d => setEnvProviders(d.envProviders || [])).catch(() => {}); }, []);
+  const hasKey = !!cfg.apiKey || envProviders.includes(cfg.provider);
+  const setProviderSel = p => { setTestState(null); setCfg(c => ({ ...c, provider: p, model: PROVIDERS[p].model || "" })); };
+  const setKey = k => {
+    setTestState(null);
+    const det = detectProvider(k);
+    setCfg(c => det && det !== c.provider ? { ...c, apiKey: k, provider: det, model: PROVIDERS[det].model } : { ...c, apiKey: k });
+  };
+  const testKey = async () => {
+    setTestState("loading");
+    try {
+      const t = await callLLM(cfgRef.current, { prompt: "Reply with exactly: OK" }, 20);
+      setTestState({ ok: true, msg: "Key works — model replied: " + String(t).trim().slice(0, 40) });
+    } catch (e) { setTestState({ ok: false, msg: e.message }); }
+  };
+  const rightRef = useRef(null);
+  const evalSeq = useRef(0);
+
+  // ── ledger auto-save: one row per ticker; first-check columns freeze,
+  //    "now" columns refresh on every re-check of the same ticker ──
+  const upsertLedger = useCallback((entry, shots) => {
+    const price = pickPrice(shots);
+    const status = entry.decision + (entry.score != null ? " " + entry.score : "");
+    const action = entry.decision === "BUY" ? "BUY" : entry.decision === "SELL" ? "SELL" : "HOLD";
+    const plan = entry.plan || {};
+    const ts = nowStamp();
+    const playTf = entry.play_tf || (shots.length ? tfLabel(shots[shots.length - 1].timeframe) : "—");
+    setLedger(prev => {
+      const i = prev.findIndex(r => r.ticker === entry.ticker);
+      if (i >= 0) {
+        const r = prev[i];
+        const upd = {
+          ...r, playTf,
+          nowPrice: price != null ? price : r.nowPrice,
+          nowStatus: status, action,
+          entry: plan.entry != null ? plan.entry : r.entry,
+          stop:  plan.stop  != null ? plan.stop  : r.stop,
+          t1:    plan.t1    != null ? plan.t1    : r.t1,
+          t2:    plan.t2    != null ? plan.t2    : r.t2,
+          checks: r.checks + 1, lastTs: ts, lastResult: entry,
+        };
+        const copy = [...prev]; copy[i] = upd;
+        return copy;
+      }
+      return [{
+        id: uid(), ticker: entry.ticker, playTf,
+        firstPrice: price, firstStatus: status, firstTs: ts,
+        nowPrice: price, nowStatus: status, lastTs: ts,
+        entry: plan.entry != null ? plan.entry : null,
+        stop:  plan.stop  != null ? plan.stop  : null,
+        t1:    plan.t1    != null ? plan.t1    : null,
+        t2:    plan.t2    != null ? plan.t2    : null,
+        action, checks: 1, lastResult: entry,
+      }, ...prev];
+    });
+  }, []);
+
+  // ── intake ──
+  const addFiles = useCallback(files => {
+    const imgs = (files || []).filter(f => f && f.type && f.type.startsWith("image/"));
+    imgs.forEach(f => {
+      const r = new FileReader();
+      r.onload = e => {
+        shrinkImage(e.target.result, f.type || "image/png").then(({ url, base64, type }) => {
+          setScreens(prev => {
+            if (prev.length >= MAX_SCREENS) return prev;
+            if (prev.some(s => s.base64 === base64)) return prev;    // dedupe exact repeats
+            return [...prev, { id: uid(), url, base64, type, status: "queued", data: null, error: null }];
+          });
+          setDirty(true);
+        });
+      };
+      r.readAsDataURL(f);
+    });
+  }, []);
+
+  const removeScreen = id => { setScreens(prev => prev.filter(s => s.id !== id)); setDirty(true); };
+  const retryScreen = id => { setScreens(prev => prev.map(s => s.id === id ? { ...s, status: "queued", data: null, error: null } : s)); setDirty(true); };
+  const clearAll = () => { setScreens([]); setResult(null); setError(null); setDirty(false); setNotes(""); };
+
+  // ── sequential auto-reader: one screen at a time, survives individual fails ──
+  const inFlight = useRef(new Set());
+  useEffect(() => {
+    if (!hasKey) return;                                   // wait for an API key
+    const busy = screens.some(s => s.status === "reading") || inFlight.current.size > 0;
+    const next = screens.find(s => s.status === "queued");
+    if (busy || !next) return;
+    inFlight.current.add(next.id);
+    setScreens(prev => prev.map(s => s.id === next.id ? { ...s, status: "reading" } : s));
+    (async () => {
+      try {
+        const raw = await callLLM(cfgRef.current, { prompt: EXTRACT_PROMPT, imageBase64: next.base64, imageType: next.type }, 2000);
+        const parsed = parseJsonLoose(raw);
+        setScreens(prev => prev.map(s => s.id === next.id ? { ...s, status: "ok", data: parsed } : s));
+      } catch (e) {
+        setScreens(prev => prev.map(s => s.id === next.id ? { ...s, status: "error", error: "Could not read: " + (e.message || "unknown error") } : s));
+      } finally {
+        inFlight.current.delete(next.id);
+        setDirty(true);
+      }
+    })();
+  }, [screens, hasKey]);
+
+  // ── combined evaluation ──
+  const evaluate = useCallback(async () => {
+    if (!hasKey) { setError("Add your AI provider API key first (🔑 AI Provider section)."); return; }
+    const ok = screens.filter(s => s.status === "ok" && s.data && s.data.isXsmc !== false);
+    if (!ok.length) { setError("No readable XSMC screens yet — paste a dashboard screenshot first."); return; }
+    const seq = ++evalSeq.current;
+    setDirty(false); setError(null); setLoading(true);
+    try {
+      const shots = [...ok].sort((a, b) => tfMinutes(b.data.timeframe) - tfMinutes(a.data.timeframe)).map(s => s.data);
+      const raw = await callLLM(cfgRef.current, { prompt: buildEvalPrompt(shots, style, notes) }, 3000);
+      const parsed = parseJsonLoose(raw);
+      if (!parsed.decision || !DECISION[parsed.decision]) throw new Error("Response missing a valid decision — please retry.");
+      if (seq !== evalSeq.current) return;                            // superseded by a newer run
+      const entry = {
+        ...parsed,
+        ticker: [...new Set(shots.map(d => d.ticker).filter(Boolean))].join("/") || "?",
+        tfs: shots.map(d => tfLabel(d.timeframe)).join(" · "),
+        nScreens: shots.length,
+        ts: new Date().toLocaleTimeString(),
+      };
+      setResult(entry);
+      setHistory(h => [entry, ...h].slice(0, 12));
+      upsertLedger(entry, shots);
+      setView("decision");
+      setTimeout(() => rightRef.current?.scrollIntoView({ behavior: "smooth" }), 80);
+    } catch (e) {
+      if (seq === evalSeq.current) setError(e.message || "Evaluation failed. Please retry.");
+    } finally {
+      if (seq === evalSeq.current) setLoading(false);
+    }
+  }, [screens, style, notes, upsertLedger, hasKey]);
+
+  // ── Auto-Pilot: when every screen is read and something changed, evaluate ──
+  useEffect(() => {
+    if (!autoPilot || loading || !dirty) return;
+    const busy = screens.some(s => s.status === "queued" || s.status === "reading");
+    const ok = screens.filter(s => s.status === "ok" && s.data && s.data.isXsmc !== false);
+    if (busy || !ok.length) return;
+    const t = setTimeout(() => evaluate(), 800);
+    return () => clearTimeout(t);
+  }, [screens, autoPilot, dirty, loading, evaluate]);
+
+  const readCount = screens.filter(s => s.status === "ok").length;
+  const busyCount = screens.filter(s => s.status === "queued" || s.status === "reading").length;
+  const tickers = [...new Set(screens.filter(s => s.status === "ok" && s.data?.ticker).map(s => String(s.data.ticker).toUpperCase()))];
+  const lvl = result?.plan || {};
+  const ls = result?.layers || {};
+
+  return (
+    <div style={{ height:"100vh", display:"grid", gridTemplateRows:"56px 1fr", background:C.bg, color:C.text, fontFamily:"system-ui,-apple-system,sans-serif" }}>
+      <style>{"*{box-sizing:border-box;margin:0;padding:0} ::-webkit-scrollbar{width:5px} ::-webkit-scrollbar-thumb{background:#1c2535;border-radius:3px} @keyframes spin{to{transform:rotate(360deg)}}"}</style>
+
+      {/* Header */}
+      <div style={{ background:C.card, borderBottom:"1px solid " + C.border, padding:"12px 20px", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
+        <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+          <div style={{ background:"linear-gradient(135deg,#00e5b0,#00c087)", borderRadius:7, width:38, height:32, display:"flex", alignItems:"center", justifyContent:"center", fontSize:11, fontWeight:900, color:"#000", ...mono, boxShadow:"0 0 14px #00e5b035" }}>V9.2</div>
+          <div>
+            <div style={{ fontWeight:700, fontSize:14 }}>XSMC Multi-Timeframe Decision</div>
+            <div style={{ fontSize:10, color:C.muted, ...mono, letterSpacing:1 }}>PASTE SCREENS · AUTO READ · PLAIN-ENGLISH VERDICT</div>
+          </div>
+        </div>
+        <div style={{ display:"flex", gap:8, alignItems:"center" }}>
+          <button onClick={() => setAutoPilot(a => !a)} title="When on, the decision runs by itself after all screens are read"
+            style={{ background: autoPilot ? "#00e5b014" : "transparent", border:"1px solid " + (autoPilot ? "#00e5b040" : C.border2), borderRadius:6, padding:"5px 12px", color: autoPilot ? C.teal : C.muted, fontSize:11, cursor:"pointer", ...mono }}>
+            {autoPilot ? "◉ AUTO-PILOT ON" : "○ AUTO-PILOT OFF"}
+          </button>
+          <button onClick={() => setView(v => v === "ledger" ? "decision" : "ledger")}
+            style={{ background: view === "ledger" ? "#f5a62314" : "transparent", border:"1px solid " + (view === "ledger" ? "#f5a62340" : C.border2), borderRadius:6, padding:"5px 12px", color: view === "ledger" ? C.gold : C.muted, fontSize:11, cursor:"pointer", ...mono }}>
+            📒 LEDGER ({ledger.length})
+          </button>
+          {history.length > 0 && <button onClick={() => setShowHist(s => !s)} style={{ background:"transparent", border:"1px solid " + C.border2, borderRadius:6, padding:"5px 12px", color:C.muted, fontSize:11, cursor:"pointer", ...mono }}>HISTORY ({history.length})</button>}
+          <button onClick={clearAll} style={{ background:"transparent", border:"1px solid " + C.border2, borderRadius:6, padding:"5px 12px", color:C.muted, fontSize:11, cursor:"pointer", ...mono }}>RESET</button>
+        </div>
+      </div>
+
+      <div style={{ display:"grid", gridTemplateColumns:"400px 1fr", height:"calc(100vh - 56px)" }}>
+
+        {/* ── LEFT: screens intake ── */}
+        <div style={{ background:C.card, borderRight:"1px solid " + C.border, padding:16, overflowY:"auto" }}>
+
+          {/* AI provider (bring your own key) */}
+          <div style={{ marginBottom:16 }}>
+            <SHdr icon="🔑" right={
+              <span style={{ ...mono, fontSize:9, color: hasKey ? C.bull : C.gold }}>{hasKey ? "READY" : "KEY NEEDED"}</span>
+            }>AI Provider</SHdr>
+            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, marginBottom:10 }}>
+              <div>
+                <div style={{ fontSize:10, letterSpacing:1.4, color:C.muted, textTransform:"uppercase", marginBottom:4, ...mono }}>Provider</div>
+                <select value={cfg.provider} onChange={e => setProviderSel(e.target.value)} style={{ ...inp, appearance:"none", cursor:"pointer" }}>
+                  {Object.entries(PROVIDERS).map(([k, p]) => <option key={k} value={k}>{p.label}</option>)}
+                </select>
+              </div>
+              <div>
+                <div style={{ fontSize:10, letterSpacing:1.4, color:C.muted, textTransform:"uppercase", marginBottom:4, ...mono }}>Model (vision-capable)</div>
+                <input type="text" value={cfg.model} placeholder={PROVIDERS[cfg.provider].model || "model id"} onChange={e => setCfg(c => ({ ...c, model: e.target.value }))} style={inp} />
+              </div>
+            </div>
+            <div style={{ fontSize:10, letterSpacing:1.4, color:C.muted, textTransform:"uppercase", marginBottom:4, ...mono }}>
+              API key{envProviders.includes(cfg.provider) ? " · optional (server key is set)" : ""}
+            </div>
+            <input type="password" value={cfg.apiKey} placeholder={PROVIDERS[cfg.provider].hint} onChange={e => setKey(e.target.value)} style={inp} autoComplete="off" />
+            {PROVIDERS[cfg.provider].needsBase && (
+              <input type="text" value={cfg.baseUrl} placeholder="https://your-host/v1 — OpenAI-compatible base URL" onChange={e => setCfg(c => ({ ...c, baseUrl: e.target.value }))} style={{ ...inp, marginTop:8 }} />
+            )}
+            <div style={{ display:"flex", gap:8, marginTop:8, alignItems:"center" }}>
+              <button onClick={testKey} disabled={testState === "loading" || !hasKey} style={{ background:"transparent", border:"1px solid " + C.border2, borderRadius:6, padding:"5px 12px", color:C.blueDim, fontSize:11, cursor: hasKey ? "pointer" : "default", ...mono }}>
+                {testState === "loading" ? "TESTING…" : "TEST KEY"}
+              </button>
+              {testState && testState !== "loading" && (
+                <span style={{ ...mono, fontSize:10, color: testState.ok ? C.bull : C.bear, flex:1, wordBreak:"break-word" }}>{testState.ok ? "✓ " : "✕ "}{testState.msg}</span>
+              )}
+            </div>
+            <div style={{ fontSize:9, color:C.dim, ...mono, marginTop:7, lineHeight:1.6 }}>
+              Any ONE key works: Anthropic · OpenAI · Gemini · Xiaomi MiMo · OpenRouter · custom endpoint. Your key stays in this browser (localStorage) and is sent only to YOUR /api/llm proxy on Vercel — never to third parties.
+            </div>
+          </div>
+
+          <div style={{ marginBottom:16 }}>
+            <SHdr icon="🖥" right={
+              <span style={{ ...mono, fontSize:9, color: busyCount ? C.blueDim : readCount ? C.bull : C.muted }}>
+                {screens.length ? readCount + "/" + screens.length + " read" : ""}
+              </span>
+            }>Screens · one per timeframe</SHdr>
+            <MultiDrop onFiles={addFiles} count={screens.length} />
+            {screens.length > 0 && (
+              <div style={{ display:"flex", flexDirection:"column", gap:7, marginTop:9 }}>
+                {screens.map(s => (
+                  <ScreenCard key={s.id} scr={s} onRemove={() => removeScreen(s.id)} onRetry={() => retryScreen(s.id)} />
+                ))}
+              </div>
+            )}
+            {!hasKey && screens.some(s => s.status === "queued") && (
+              <div style={{ marginTop:8, padding:"7px 11px", borderRadius:6, fontSize:11, ...mono, background:"#f5a62312", border:"1px solid #f5a62330", color:C.gold }}>
+                ⚠ Screens are waiting — add an API key in the 🔑 section above.
+              </div>
+            )}
+            {tickers.length > 1 && (
+              <div style={{ marginTop:8, padding:"7px 11px", borderRadius:6, fontSize:11, ...mono, background:"#f5a62312", border:"1px solid #f5a62330", color:C.gold }}>
+                ⚠ Screens show different tickers: {tickers.join(", ")}
+              </div>
+            )}
+          </div>
+
+          <div style={{ marginBottom:16 }}>
+            <SHdr icon="🎛">Context (optional)</SHdr>
+            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, marginBottom:10 }}>
+              <div>
+                <div style={{ fontSize:10, letterSpacing:1.4, color:C.muted, textTransform:"uppercase", marginBottom:4, ...mono }}>Style</div>
+                <select value={style} onChange={e => setStyle(e.target.value)} style={{ ...inp, appearance:"none", cursor:"pointer" }}>
+                  <option value="Auto">Auto (from mode tag)</option>
+                  <option value="Scalping">Scalping</option>
+                  <option value="Intraday">Intraday</option>
+                  <option value="Swing">Swing</option>
+                </select>
+              </div>
+              <div>
+                <div style={{ fontSize:10, letterSpacing:1.4, color:C.muted, textTransform:"uppercase", marginBottom:4, ...mono }}>Screens</div>
+                <div style={{ ...inp, background:C.card2, color:C.muted }}>{screens.length} / {MAX_SCREENS}</div>
+              </div>
+            </div>
+            <textarea value={notes} onChange={e => setNotes(e.target.value)} placeholder="Anything the charts can't show — news, your open risk, gut read…" rows={2} style={{ ...inp, resize:"none", lineHeight:1.5 }} />
+          </div>
+
+          <button onClick={evaluate} disabled={loading || busyCount > 0} style={{
+            width:"100%", padding:"13px 0",
+            background: loading || busyCount ? C.dim : "linear-gradient(135deg,#00e5b0cc,#00c087cc)",
+            border:"none", borderRadius:8, cursor: loading || busyCount ? "default" : "pointer",
+            color: loading || busyCount ? C.muted : "#000", ...mono, fontWeight:800,
+            fontSize:13, letterSpacing:2, textTransform:"uppercase",
+            boxShadow: loading || busyCount ? "none" : "0 0 20px #00e5b025",
+          }}>
+            {busyCount ? "READING " + busyCount + " SCREEN" + (busyCount > 1 ? "S" : "") + "…" : loading ? "COMBINING…" : "⬡  GET DECISION"}
+          </button>
+
+          {error && (
+            <div style={{ marginTop:10, padding:"10px 12px", background:"#ff3d5a12", border:"1px solid #ff3d5a30", borderRadius:7 }}>
+              <div style={{ ...mono, fontSize:10, fontWeight:700, color:C.bear, letterSpacing:1, marginBottom:5 }}>⚠ FAILED</div>
+              <div style={{ fontSize:11, color:C.bear, ...mono, lineHeight:1.6, wordBreak:"break-word" }}>{error}</div>
+              <div style={{ fontSize:10, color:C.muted, ...mono, marginTop:5 }}>Retry usually fixes it · you can also re-read a screen with ↻</div>
+            </div>
+          )}
+          <div style={{ height:20 }} />
+        </div>
+
+        {/* ── RIGHT: verdict ── */}
+        <div ref={rightRef} style={{ padding:20, overflowY:"auto", background:C.bg, display:"flex", flexDirection:"column", gap:12 }}>
+
+          {/* Ledger dashboard */}
+          {view === "ledger" && (
+            <Ledger
+              rows={ledger}
+              onOpen={r => { if (r.lastResult) { setResult(r.lastResult); setView("decision"); } }}
+              onDelete={id => setLedger(prev => prev.filter(x => x.id !== id))}
+              onClear={() => setLedger([])}
+            />
+          )}
+
+          {/* History strip */}
+          {view === "decision" && showHist && history.length > 0 && (
+            <div style={{ display:"flex", gap:8, overflowX:"auto", paddingBottom:4 }}>
+              {history.map((h, i) => { const d = DECISION[h.decision] || DECISION.WAIT; return (
+                <button key={i} onClick={() => { setResult(h); setShowHist(false); }} style={{ background:d.bg, border:"1px solid " + d.border, borderRadius:8, padding:"7px 13px", cursor:"pointer", flexShrink:0, textAlign:"left" }}>
+                  <div style={{ ...mono, fontSize:11, color:d.color, fontWeight:700 }}>{h.decision} — {h.ticker}</div>
+                  <div style={{ fontSize:10, color:C.muted, ...mono }}>{h.tfs} · {h.grade} · {h.ts}</div>
+                </button>
+              );})}
+            </div>
+          )}
+
+          {/* Empty */}
+          {view === "decision" && !result && !loading && (
+            <div style={{ display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", flex:1, gap:14, minHeight:400 }}>
+              <div style={{ fontSize:32, opacity:.3 }}>◎</div>
+              <div style={{ textAlign:"center", fontSize:13, color:C.muted, ...mono, lineHeight:1.9 }}>
+                Paste 1–{MAX_SCREENS} XSMC screenshots<br/>(same ticker, different timeframes)<br/><br/>
+                They are read automatically —<br/>the decision follows on its own.
+              </div>
+            </div>
+          )}
+
+          {/* Loading */}
+          {view === "decision" && loading && (
+            <div style={{ display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", flex:1, gap:16, minHeight:400 }}>
+              <div style={{ width:52, height:52, borderRadius:"50%", border:"3px solid #1c2535", borderTopColor:C.teal, animation:"spin .9s linear infinite" }} />
+              <div style={{ textAlign:"center" }}>
+                <div style={{ ...mono, fontSize:12, color:C.teal, letterSpacing:2 }}>COMBINING TIMEFRAMES</div>
+                <div style={{ fontSize:11, color:C.muted, marginTop:5, ...mono }}>Top-down read · 7 checks · plain-English verdict…</div>
+              </div>
+            </div>
+          )}
+
+          {/* Result */}
+          {view === "decision" && result && !loading && (() => {
+            const d = DECISION[result.decision] || DECISION.WAIT;
+            const g = GRADE_COLOR[result.grade] || C.muted;
+            const al = result.alignment || {};
+            const alC = ALIGN_C[al.verdict] || C.gold;
+            return (
+              <>
+                {/* Hero */}
+                <div style={{ background:d.bg, border:"1px solid " + d.border, borderRadius:12, padding:"20px 22px", display:"flex", alignItems:"center", gap:18 }}>
+                  <div style={{ display:"flex", alignItems:"center", gap:10, flexShrink:0 }}>
+                    <div style={{ fontSize:28, color:d.color, lineHeight:1 }}>{d.icon}</div>
+                    <div style={{ ...mono, fontSize:38, fontWeight:900, letterSpacing:-1, lineHeight:1, color:d.color }}>{result.decision}</div>
+                  </div>
+                  <div style={{ flex:1 }}>
+                    <div style={{ display:"flex", alignItems:"center", gap:10, marginBottom:8 }}>
+                      <ScoreBar score={result.score || 0} color={d.color} />
+                      <span style={{ ...mono, fontSize:13, fontWeight:700, color:g, minWidth:30 }}>{result.score}</span>
+                      <span style={{ ...mono, fontSize:11, fontWeight:700, padding:"2px 7px", borderRadius:4, background:g + "18", border:"1px solid " + g + "30", color:g, letterSpacing:1 }}>{result.grade}</span>
+                      <span style={{ ...mono, fontSize:10, padding:"2px 7px", borderRadius:4, background:"#1c253540", color:SIZE_C[result.sizing] || C.muted, letterSpacing:1 }}>{result.sizing || "—"}</span>
+                    </div>
+                    <div style={{ display:"flex", gap:6, flexWrap:"wrap", alignItems:"center" }}>
+                      <Chip color={C.text}>{result.ticker}</Chip>
+                      <Chip>{result.tfs}</Chip>
+                      <Chip color={alC} bg={alC + "14"}>{al.verdict || "—"}</Chip>
+                      {result.play_tf && <Chip color={C.teal} bg="#00e5b014">PLAY ON {result.play_tf}</Chip>}
+                      <Chip color={C.blueDim} bg="#2962ff14">📸 {result.nScreens} SCREEN{result.nScreens > 1 ? "S" : ""}</Chip>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Headline + story */}
+                <div style={{ background:C.card, border:"1px solid " + d.color + "28", borderRadius:10, padding:"15px 17px" }}>
+                  <div style={{ fontSize:9, ...mono, letterSpacing:2, color:d.color, textTransform:"uppercase", marginBottom:8 }}>▶ IN SHORT</div>
+                  <div style={{ fontSize:15, fontWeight:600, color:C.text, lineHeight:1.5, marginBottom:8 }}>{result.headline || "—"}</div>
+                  {(result.story || []).map((s, i) => (
+                    <div key={i} style={{ fontSize:13, color:C.text, lineHeight:1.65, opacity:.9 }}>{s}</div>
+                  ))}
+                </div>
+
+                {/* Warnings */}
+                {(result.warnings || []).length > 0 && (
+                  <div style={{ background:"#f5a6230e", border:"1px solid #f5a62328", borderRadius:9, padding:"11px 15px" }}>
+                    <div style={{ fontSize:9, ...mono, letterSpacing:2, color:C.gold, textTransform:"uppercase", marginBottom:7 }}>⚠ HEADS-UP</div>
+                    {result.warnings.map((w, i) => (
+                      <div key={i} style={{ display:"flex", gap:7, fontSize:12, color:C.text, lineHeight:1.55, marginBottom:4 }}>
+                        <span style={{ color:C.gold, flexShrink:0 }}>⚠</span><span>{w}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Timeframe ladder */}
+                <div style={{ background:C.card, border:"1px solid " + C.border, borderRadius:9, padding:"12px 15px" }}>
+                  <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:10 }}>
+                    <div style={{ fontSize:9, ...mono, letterSpacing:2, color:C.muted, textTransform:"uppercase", flex:1 }}>TIMEFRAME LADDER · TOP-DOWN</div>
+                    <span style={{ fontSize:10, ...mono, color:alC }}>{al.note || ""}</span>
+                  </div>
+                  {(result.screens || []).map((s, i) => {
+                    const lc = LEAN_C[s.lean] || C.gold;
+                    return (
+                      <div key={i} style={{ display:"flex", alignItems:"flex-start", gap:10, padding:"7px 0", borderTop: i ? "1px solid " + C.border : "none" }}>
+                        <span style={{ ...mono, fontSize:11, fontWeight:800, color:C.teal, minWidth:34 }}>{s.tf}</span>
+                        <span style={{ ...mono, fontSize:12, color:lc, minWidth:18 }}>{LEAN_I[s.lean] || "→"}</span>
+                        <span style={{ fontSize:12.5, color:C.text, lineHeight:1.5 }}>{s.read}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Plan */}
+                <div>
+                  <div style={{ fontSize:9, ...mono, letterSpacing:2, color:C.muted, textTransform:"uppercase", marginBottom:8 }}>THE PLAN</div>
+                  {lvl.action && (
+                    <div style={{ marginBottom:8, fontSize:13, fontWeight:600, color:C.text, padding:"10px 13px", background:C.card, border:"1px solid " + C.border, borderRadius:8 }}>
+                      {lvl.action}
+                    </div>
+                  )}
+                  <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr 1fr 1fr", gap:10 }}>
+                    {[
+                      { title:"ENTRY", price:lvl.entry, color:C.blueDim, note:"Where to get in", sub:null },
+                      { title:"STOP LOSS", price:lvl.stop, color:C.bear, note:lvl.stop_why || "Where the idea dies", sub:null },
+                      { title:"TARGET 1", price:lvl.t1, color:C.gold, note:"First profit stop", sub:lvl.t1_r },
+                      { title:"TARGET 2", price:lvl.t2, color:C.teal, note:"Final target", sub:lvl.t2_r },
+                    ].map(({ title, price, color, note, sub }) => (
+                      <div key={title} style={{ background:C.card, border:"1px solid " + color + "20", borderRadius:9, padding:"13px 14px" }}>
+                        <div style={{ fontSize:9, ...mono, letterSpacing:2, color:C.muted, textTransform:"uppercase", marginBottom:8 }}>{title}</div>
+                        <Price value={price} color={color} />
+                        <div style={{ fontSize:10, ...mono, color:C.muted, marginTop:4 }}>{note}</div>
+                        {sub && <div style={{ fontSize:11, ...mono, fontWeight:700, color, marginTop:2, letterSpacing:1 }}>{sub}</div>}
+                      </div>
+                    ))}
+                  </div>
+                  {lvl.partial && (
+                    <div style={{ marginTop:7, fontSize:11, color:C.muted, ...mono, padding:"7px 12px", background:C.card, border:"1px solid " + C.border, borderRadius:7 }}>
+                      📌 {lvl.partial}
+                    </div>
+                  )}
+                </div>
+
+                {/* 7-layer */}
+                <div style={{ background:C.card, border:"1px solid " + C.border, borderRadius:9, padding:"12px 15px" }}>
+                  <div style={{ fontSize:9, ...mono, letterSpacing:2, color:C.muted, textTransform:"uppercase", marginBottom:10 }}>7 QUALITY CHECKS</div>
+                  <div style={{ display:"grid", gridTemplateColumns:"repeat(7,1fr)", gap:6 }}>
+                    {[["regime","REGIME"],["location","PRICE ZONE"],["mtf","TIMEFRAMES"],["sweep","SWEEP"],["displacement","PUSH"],["structure","STRUCTURE"],["zone","ZONE"]].map(([k, l]) => (
+                      <LayerDot key={k} label={l} value={ls[k]} />
+                    ))}
+                  </div>
+                </div>
+
+                {/* Good / Risks */}
+                <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 }}>
+                  <div style={{ background:C.card, border:"1px solid #00c08718", borderRadius:9, padding:"12px 14px" }}>
+                    <div style={{ fontSize:9, ...mono, letterSpacing:2, color:C.bull, textTransform:"uppercase", marginBottom:8 }}>↑ WHAT'S GOOD</div>
+                    {(result.good || []).slice(0, 3).map((e, i) => (
+                      <div key={i} style={{ display:"flex", gap:7, fontSize:12, color:C.text, lineHeight:1.5, marginBottom:5 }}>
+                        <span style={{ color:C.bull, flexShrink:0 }}>◆</span><span>{e}</span>
+                      </div>
+                    ))}
+                    {!result.good?.length && <div style={{ fontSize:11, color:C.muted, ...mono }}>—</div>}
+                  </div>
+                  <div style={{ background:C.card, border:"1px solid #f5a62318", borderRadius:9, padding:"12px 14px" }}>
+                    <div style={{ fontSize:9, ...mono, letterSpacing:2, color:C.gold, textTransform:"uppercase", marginBottom:8 }}>⚠ WHAT COULD HURT</div>
+                    {(result.risks || []).slice(0, 3).map((c, i) => (
+                      <div key={i} style={{ display:"flex", gap:7, fontSize:12, color:C.text, lineHeight:1.5, marginBottom:5 }}>
+                        <span style={{ color:C.gold, flexShrink:0 }}>⚠</span><span>{c}</span>
+                      </div>
+                    ))}
+                    {!result.risks?.length && <div style={{ fontSize:11, color:C.muted, ...mono }}>—</div>}
+                  </div>
+                </div>
+
+                {/* Change-mind + next step */}
+                {result.change_mind && (
+                  <div style={{ background:"#ff3d5a0c", border:"1px solid #ff3d5a20", borderRadius:8, padding:"11px 15px", display:"flex", alignItems:"center", gap:10 }}>
+                    <span style={{ color:C.bear, fontSize:14, flexShrink:0 }}>✕</span>
+                    <span style={{ fontSize:12, color:C.text, lineHeight:1.5 }}><strong style={{ color:C.bear }}>This is wrong if:</strong> {result.change_mind}</span>
+                  </div>
+                )}
+                {result.next_step && (
+                  <div style={{ background:"#00e5b00c", border:"1px solid #00e5b022", borderRadius:8, padding:"11px 15px", display:"flex", alignItems:"center", gap:10 }}>
+                    <span style={{ color:C.teal, fontSize:14, flexShrink:0 }}>➤</span>
+                    <span style={{ fontSize:12.5, color:C.text, lineHeight:1.5 }}><strong style={{ color:C.teal }}>Do this now:</strong> {result.next_step}</span>
+                  </div>
+                )}
+
+                <button onClick={evaluate} style={{ padding:"9px", background:"transparent", border:"1px solid " + C.border, borderRadius:7, color:C.muted, ...mono, fontSize:11, cursor:"pointer", letterSpacing:2 }}>↺ RE-EVALUATE</button>
+              </>
+            );
+          })()}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>

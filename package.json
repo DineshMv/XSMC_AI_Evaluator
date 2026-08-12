@@ -1,0 +1,6 @@
+{
+  "name": "xsmc-ai-evaluator",
+  "version": "9.2.0",
+  "private": true,
+  "description": "XSMC V9.2 multi-timeframe AI trade evaluator — bring your own AI key (Anthropic / OpenAI / Gemini / Xiaomi MiMo / OpenRouter / custom)"
+}
